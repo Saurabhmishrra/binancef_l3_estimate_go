@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -649,6 +650,16 @@ func wsHandler() http.HandlerFunc {
 		}
 		defer conn.Close()
 
+		// gorilla permits only one concurrent writer per connection. The ticker
+		// loop below and the reader goroutine both send, so funnel every write
+		// through this mutex — unsynchronized writes panic the handler.
+		var writeMu sync.Mutex
+		send := func(v any) error {
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			return conn.WriteJSON(v)
+		}
+
 		ticker := time.NewTicker(50 * time.Millisecond) // 20 FPS for L3 data
 		defer ticker.Stop()
 
@@ -673,14 +684,14 @@ func wsHandler() http.HandlerFunc {
 								"type":    "error",
 								"message": err.Error(),
 							}
-							conn.WriteJSON(errorMsg)
+							send(errorMsg)
 						} else {
 							// Notify successful switch
 							switchMsg := map[string]any{
 								"type":   "symbol_switched",
 								"symbol": strings.ToUpper(newSymbol),
 							}
-							conn.WriteJSON(switchMsg)
+							send(switchMsg)
 						}
 					}
 
@@ -704,7 +715,7 @@ func wsHandler() http.HandlerFunc {
 						"kmeans_mode":  enabled,
 						"num_clusters": clusters,
 					}
-					conn.WriteJSON(responseMsg)
+					send(responseMsg)
 
 				case "get_clustering_info":
 					appState.mu.RLock()
@@ -716,7 +727,7 @@ func wsHandler() http.HandlerFunc {
 						"kmeans_mode":  enabled,
 						"num_clusters": clusters,
 					}
-					conn.WriteJSON(responseMsg)
+					send(responseMsg)
 
 				case "refresh_precision":
 					appState.mu.Lock()
@@ -727,7 +738,7 @@ func wsHandler() http.HandlerFunc {
 						"type":    "precision_refreshed",
 						"message": "Precision information updated",
 					}
-					conn.WriteJSON(responseMsg)
+					send(responseMsg)
 
 				case "get_precision_info":
 					appState.mu.RLock()
@@ -738,7 +749,7 @@ func wsHandler() http.HandlerFunc {
 						"type":      "precision_info",
 						"precision": precision,
 					}
-					conn.WriteJSON(responseMsg)
+					send(responseMsg)
 				}
 			}
 		}()
@@ -755,7 +766,7 @@ func wsHandler() http.HandlerFunc {
 					"data": snapshot,
 				}
 
-				if err := conn.WriteJSON(message); err != nil {
+				if err := send(message); err != nil {
 					return
 				}
 			}
@@ -771,11 +782,9 @@ func switchSymbol(newSymbol string) error {
 		return nil // Already on this symbol
 	}
 
-	// Cancel current Binance connection
-	select {
-	case appState.binanceCancel <- true:
-	default:
-	}
+	// Cancel current Binance connection. Closing broadcasts to every waiter;
+	// a single send would be consumed by whichever goroutine got there first.
+	close(appState.binanceCancel)
 
 	// Create new book and start new connection
 	appState.book = NewL3OrderBook(newSymbol)
@@ -787,6 +796,14 @@ func switchSymbol(newSymbol string) error {
 	return nil
 }
 
+// errCancelled unwinds connectAndSync on a symbol switch, so the caller can
+// tell a deliberate teardown from a connection failure worth retrying.
+var errCancelled = errors.New("binance sync cancelled")
+
+// A @100ms stream should never go quiet this long, and Binance pings every few
+// minutes besides. Silence past this means the link is dead.
+const readTimeout = 60 * time.Second
+
 func runBinanceSync(symbol string, book *L3OrderBook, cancel chan bool) {
 	for {
 		select {
@@ -794,11 +811,22 @@ func runBinanceSync(symbol string, book *L3OrderBook, cancel chan bool) {
 			log.Printf("Cancelling Binance sync for %s", strings.ToUpper(symbol))
 			return
 		default:
-			if err := connectAndSync(symbol, book, cancel); err != nil {
-				log.Printf("Connection failed for %s: %v, retrying in 5s...", strings.ToUpper(symbol), err)
-				time.Sleep(5 * time.Second)
-				continue
-			}
+		}
+
+		err := connectAndSync(symbol, book, cancel)
+		if errors.Is(err, errCancelled) {
+			log.Printf("Cancelling Binance sync for %s", strings.ToUpper(symbol))
+			return
+		}
+		if err != nil {
+			log.Printf("Connection failed for %s: %v, reconnecting in 5s...", strings.ToUpper(symbol), err)
+		}
+
+		select {
+		case <-cancel:
+			log.Printf("Cancelling Binance sync for %s", strings.ToUpper(symbol))
+			return
+		case <-time.After(5 * time.Second):
 		}
 	}
 }
@@ -814,6 +842,17 @@ func connectAndSync(symbol string, book *L3OrderBook, cancel chan bool) error {
 
 	log.Println("Connected Binance WS:", wsURL)
 
+	// ReadMessage blocks, so cancellation closes the socket to unblock it.
+	watchdogDone := make(chan struct{})
+	defer close(watchdogDone)
+	go func() {
+		select {
+		case <-cancel:
+			ws.Close()
+		case <-watchdogDone:
+		}
+	}()
+
 	// Fetch initial snapshot
 	snapURL := fmt.Sprintf("https://fapi.binance.com/fapi/v1/depth?symbol=%s&limit=1000",
 		strings.ToUpper(symbol))
@@ -822,7 +861,7 @@ func connectAndSync(symbol string, book *L3OrderBook, cancel chan bool) error {
 	for {
 		select {
 		case <-cancel:
-			return fmt.Errorf("cancelled during snapshot fetch")
+			return errCancelled
 		default:
 			resp, err := http.Get(snapURL)
 			if err == nil && resp.StatusCode == 200 {
@@ -843,34 +882,38 @@ snapshotLoaded:
 	book.loadSnapshot(&snapResp)
 	log.Printf("L3 Order Book snapshot loaded: %d", snapResp.LastUpdateID)
 
+	ws.SetReadDeadline(time.Now().Add(readTimeout))
+	ws.SetPongHandler(func(string) error {
+		return ws.SetReadDeadline(time.Now().Add(readTimeout))
+	})
+	ws.SetPingHandler(func(data string) error {
+		ws.SetReadDeadline(time.Now().Add(readTimeout))
+		return ws.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(10*time.Second))
+	})
+
 	// Process real-time updates
 	for {
-		select {
-		case <-cancel:
-			log.Printf("Cancelling Binance sync for %s", strings.ToUpper(symbol))
-			return fmt.Errorf("cancelled")
-		default:
-			// Set a reasonable read deadline
-			ws.SetReadDeadline(time.Now().Add(1 * time.Second))
-			_, msg, err := ws.ReadMessage()
-			if err != nil {
-				if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-					return fmt.Errorf("websocket read error: %w", err)
-				}
-				// Handle timeout or normal close
-				if netErr, ok := err.(interface{ Timeout() bool }); ok && netErr.Timeout() {
-					continue // Timeout, check cancel channel again
-				}
-				return fmt.Errorf("websocket error: %w", err)
+		_, msg, err := ws.ReadMessage()
+		if err != nil {
+			// gorilla marks the connection failed after ANY read error, a deadline
+			// timeout included, and every later read returns that same error. Polling
+			// on here spins until its 1000-read panic guard trips, so always unwind
+			// and let runBinanceSync redial.
+			select {
+			case <-cancel:
+				return errCancelled
+			default:
 			}
-
-			var update binanceWSUpdate
-			if err := json.Unmarshal(msg, &update); err != nil {
-				log.Printf("Failed to unmarshal update: %v", err)
-				continue
-			}
-
-			book.applyDelta(&update)
+			return fmt.Errorf("websocket read: %w", err)
 		}
+		ws.SetReadDeadline(time.Now().Add(readTimeout))
+
+		var update binanceWSUpdate
+		if err := json.Unmarshal(msg, &update); err != nil {
+			log.Printf("Failed to unmarshal update: %v", err)
+			continue
+		}
+
+		book.applyDelta(&update)
 	}
 }
