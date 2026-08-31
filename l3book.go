@@ -310,16 +310,22 @@ func (ob *L3OrderBook) updateQueue(side map[string]*OrderQueue, price string, ne
 		}
 
 		if !removed {
-			// No exact match - reduce largest order
-			largestIdx := queue.largestOrderIndex()
-			if largestIdx >= 0 {
-				if queue.orders[largestIdx].GreaterThan(diff) {
-					// Partial reduction of largest order
-					queue.orders[largestIdx] = queue.orders[largestIdx].Sub(diff)
-				} else {
-					// Remove entire largest order
-					queue.orders = append(queue.orders[:largestIdx], queue.orders[largestIdx+1:]...)
+			// No exact match - consume from the largest orders until diff is exhausted.
+			// A single pass is not enough: when diff exceeds the largest resting order,
+			// the remainder must cascade into the next largest, or the level's queue sum
+			// drifts above the L2 depth the exchange reported and never recovers.
+			remaining := diff
+			for remaining.IsPositive() {
+				largestIdx := queue.largestOrderIndex()
+				if largestIdx < 0 {
+					break // queue emptied; cannot happen while newQty > 0, defensive only
 				}
+				if queue.orders[largestIdx].GreaterThan(remaining) {
+					queue.orders[largestIdx] = queue.orders[largestIdx].Sub(remaining)
+					break
+				}
+				remaining = remaining.Sub(queue.orders[largestIdx])
+				queue.orders = append(queue.orders[:largestIdx], queue.orders[largestIdx+1:]...)
 			}
 		}
 	}
