@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/shopspring/decimal"
+)
 
 func TestAcceptPerp(t *testing.T) {
 	tests := []struct {
@@ -65,5 +70,71 @@ func TestAcceptSpot(t *testing.T) {
 				t.Errorf("acceptSpot(%d, %v, %+v) = %v, want %v", tt.lastID, tt.first, tt.upd, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestParseLevels confirms malformed entries are skipped rather than failing
+// the whole message, and that well-formed entries decode to the right price
+// (kept as the exact wire string) and quantity (decimal).
+func TestParseLevels(t *testing.T) {
+	raw := [][]string{
+		{"100.50", "1.5"},          // good
+		{"only-one-field"},         // too short, skipped
+		{"100.60", "not-a-number"}, // bad qty, skipped
+		{"100.70", "2.25"},         // good
+		{},                         // empty, skipped
+	}
+
+	got := parseLevels(raw)
+	if len(got) != 2 {
+		t.Fatalf("parseLevels() returned %d levels, want 2: %+v", len(got), got)
+	}
+	if got[0].Price != "100.50" || !got[0].Qty.Equal(decimal.RequireFromString("1.5")) {
+		t.Errorf("level 0 = %+v, want price 100.50 qty 1.5", got[0])
+	}
+	if got[1].Price != "100.70" || !got[1].Qty.Equal(decimal.RequireFromString("2.25")) {
+		t.Errorf("level 1 = %+v, want price 100.70 qty 2.25", got[1])
+	}
+}
+
+// TestBinanceDepthMsgToUpdate is a regression test for the defect this type
+// exists to fix: main.go's pre-existing binanceWSUpdate declared its `u`
+// field lowercase (unexported), so encoding/json silently left it at zero.
+// binanceDepthMsg exports every field; this asserts U/u/pu actually populate
+// FirstID/FinalID/PrevID via a real json.Unmarshal round trip, and that
+// toUpdate carries them through along with the parsed levels.
+func TestBinanceDepthMsgToUpdate(t *testing.T) {
+	raw := []byte(`{"U":100,"u":110,"pu":99,"b":[["10.5","2.0"]],"a":[["10.6","3.0"]]}`)
+	var msg binanceDepthMsg
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if msg.FirstID != 100 || msg.FinalID != 110 || msg.PrevID != 99 {
+		t.Fatalf("msg = %+v, want FirstID=100 FinalID=110 PrevID=99", msg)
+	}
+
+	upd := msg.toUpdate()
+	if upd.FirstID != 100 || upd.FinalID != 110 || upd.PrevID != 99 {
+		t.Errorf("toUpdate() ids = %+v, want FirstID=100 FinalID=110 PrevID=99", upd)
+	}
+	if len(upd.Bids) != 1 || upd.Bids[0].Price != "10.5" || !upd.Bids[0].Qty.Equal(decimal.RequireFromString("2.0")) {
+		t.Errorf("toUpdate() bids = %+v, want one level 10.5/2.0", upd.Bids)
+	}
+	if len(upd.Asks) != 1 || upd.Asks[0].Price != "10.6" || !upd.Asks[0].Qty.Equal(decimal.RequireFromString("3.0")) {
+		t.Errorf("toUpdate() asks = %+v, want one level 10.6/3.0", upd.Asks)
+	}
+}
+
+// TestBinanceDepthMsgSpotOmitsPrevID confirms the spot payload shape, which
+// never sends pu, decodes PrevID to the zero value instead of failing to
+// unmarshal.
+func TestBinanceDepthMsgSpotOmitsPrevID(t *testing.T) {
+	raw := []byte(`{"U":200,"u":205,"b":[],"a":[]}`)
+	var msg binanceDepthMsg
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if msg.PrevID != 0 {
+		t.Errorf("PrevID = %d, want 0 for a payload with no pu field", msg.PrevID)
 	}
 }
