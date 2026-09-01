@@ -149,3 +149,109 @@ func TestUpdateQueueFIFO(t *testing.T) {
 		}
 	})
 }
+
+// naiveL2 is a deliberately dumb L2 book: a price -> quantity map with no
+// queue modelling at all. It is the oracle the L3 engine is checked against.
+type naiveL2 struct {
+	bids map[string]decimal.Decimal
+	asks map[string]decimal.Decimal
+}
+
+func newNaiveL2(snap Snapshot) *naiveL2 {
+	n := &naiveL2{
+		bids: make(map[string]decimal.Decimal),
+		asks: make(map[string]decimal.Decimal),
+	}
+	for _, l := range snap.Bids {
+		if !l.Qty.IsZero() {
+			n.bids[l.Price] = l.Qty
+		}
+	}
+	for _, l := range snap.Asks {
+		if !l.Qty.IsZero() {
+			n.asks[l.Price] = l.Qty
+		}
+	}
+	return n
+}
+
+func (n *naiveL2) apply(upd DepthUpdate) {
+	for _, l := range upd.Bids {
+		if l.Qty.IsZero() {
+			delete(n.bids, l.Price)
+		} else {
+			n.bids[l.Price] = l.Qty
+		}
+	}
+	for _, l := range upd.Asks {
+		if l.Qty.IsZero() {
+			delete(n.asks, l.Price)
+		} else {
+			n.asks[l.Price] = l.Qty
+		}
+	}
+}
+
+func assertSameL2(t *testing.T, step int, side string, got, want map[string]decimal.Decimal) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("step %d %s: %d levels, want %d", step, side, len(got), len(want))
+	}
+	for price, wantQty := range want {
+		gotQty, ok := got[price]
+		if !ok {
+			t.Fatalf("step %d %s: missing level %s", step, side, price)
+		}
+		if !gotQty.Equal(wantQty) {
+			t.Fatalf("step %d %s @ %s: got %s, want %s", step, side, price, gotQty, wantQty)
+		}
+	}
+}
+
+func TestL3AggregatesBackToL2(t *testing.T) {
+	snap := Snapshot{
+		LastUpdateID: 1000,
+		Bids: []PriceLevel{
+			{Price: "100.00", Qty: d("5")},
+			{Price: "99.90", Qty: d("12")},
+		},
+		Asks: []PriceLevel{
+			{Price: "100.10", Qty: d("7")},
+			{Price: "100.20", Qty: d("3")},
+		},
+	}
+
+	updates := []DepthUpdate{
+		// add liquidity at an existing level
+		{FirstID: 1001, FinalID: 1001, PrevID: 1000, Bids: []PriceLevel{{Price: "100.00", Qty: d("9")}}},
+		// partial fill at the front
+		{FirstID: 1002, FinalID: 1002, PrevID: 1001, Bids: []PriceLevel{{Price: "100.00", Qty: d("6")}}},
+		// brand new level
+		{FirstID: 1003, FinalID: 1003, PrevID: 1002, Bids: []PriceLevel{{Price: "99.95", Qty: d("4")}}},
+		// delete a level
+		{FirstID: 1004, FinalID: 1004, PrevID: 1003, Bids: []PriceLevel{{Price: "99.90", Qty: decimal.Zero}}},
+		// both sides in one update
+		{FirstID: 1005, FinalID: 1005, PrevID: 1004,
+			Bids: []PriceLevel{{Price: "100.00", Qty: d("1")}},
+			Asks: []PriceLevel{{Price: "100.10", Qty: d("11")}, {Price: "100.20", Qty: decimal.Zero}}},
+		// re-add a previously deleted level
+		{FirstID: 1006, FinalID: 1006, PrevID: 1005, Bids: []PriceLevel{{Price: "99.90", Qty: d("2")}}},
+	}
+
+	ob := NewL3OrderBook(VenueBinancePerp, "ETHUSDT")
+	ob.loadSnapshot(snap)
+	oracle := newNaiveL2(snap)
+
+	gotBids, gotAsks := ob.aggregateL2()
+	assertSameL2(t, 0, "bids", gotBids, oracle.bids)
+	assertSameL2(t, 0, "asks", gotAsks, oracle.asks)
+
+	for i, upd := range updates {
+		ob.applyDelta(upd)
+		oracle.apply(upd)
+
+		gotBids, gotAsks := ob.aggregateL2()
+		assertSameL2(t, i+1, "bids", gotBids, oracle.bids)
+		assertSameL2(t, i+1, "asks", gotAsks, oracle.asks)
+	}
+}
