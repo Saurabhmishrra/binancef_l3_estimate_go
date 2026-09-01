@@ -73,6 +73,94 @@ func TestAcceptSpot(t *testing.T) {
 	}
 }
 
+// TestNewBinanceVenueWiring guards NewBinancePerp/NewBinanceSpot's wiring:
+// which host each venue points at, which accept function it binds, and
+// whether it needs the spot-only post-buffer snapshot staleness check.
+//
+// TestAcceptPerp and TestAcceptSpot above cover acceptPerp/acceptSpot in
+// isolation, but neither touches which constructor binds which one. Swapping
+// `accept: acceptPerp` and `accept: acceptSpot` between NewBinancePerp and
+// NewBinanceSpot would still pass every other test in this file — it would
+// only surface live, as a perp book that gap-loops forever at startup
+// because it was validated against spot's lastID+1 straddle instead of
+// perp's no-+1 straddle. This test calls through the constructors (not the
+// bare functions) so a swap fails here.
+func TestNewBinanceVenueWiring(t *testing.T) {
+	// acceptPerp and acceptSpot disagree on this one input. At lastID=100,
+	// an event starting at FirstID=101 sits exactly at lastID+1: spot's rule
+	// allows U <= lastID+1, so this straddles and applies; perp's rule has
+	// no +1 and requires U <= lastID, so the identical input is a gap.
+	const lastID = int64(100)
+	distinguishing := DepthUpdate{FirstID: 101, FinalID: 105}
+
+	tests := []struct {
+		name                     string
+		venue                    Venue
+		wantID                   VenueID
+		wantWSURL                string
+		wantDepthURL             string
+		wantInfoURL              string
+		wantNeedSnapshotAfterBuf bool
+		wantAcceptVerdict        seqVerdict
+	}{
+		{
+			name:                     "perp",
+			venue:                    NewBinancePerp(),
+			wantID:                   VenueBinancePerp,
+			wantWSURL:                "wss://fstream.binance.com/ws/%s@depth@100ms",
+			wantDepthURL:             "https://fapi.binance.com/fapi/v1/depth?symbol=%s&limit=1000",
+			wantInfoURL:              "https://fapi.binance.com/fapi/v1/exchangeInfo",
+			wantNeedSnapshotAfterBuf: false,
+			wantAcceptVerdict:        seqGap,
+		},
+		{
+			name:                     "spot",
+			venue:                    NewBinanceSpot(),
+			wantID:                   VenueBinanceSpot,
+			wantWSURL:                "wss://stream.binance.com:9443/ws/%s@depth@100ms",
+			wantDepthURL:             "https://api.binance.com/api/v3/depth?symbol=%s&limit=1000",
+			wantInfoURL:              "https://api.binance.com/api/v3/exchangeInfo",
+			wantNeedSnapshotAfterBuf: true,
+			wantAcceptVerdict:        seqApply,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bv, ok := tt.venue.(*binanceVenue)
+			if !ok {
+				t.Fatalf("venue is %T, want *binanceVenue", tt.venue)
+			}
+			if bv.id != tt.wantID {
+				t.Errorf("id = %v, want %v", bv.id, tt.wantID)
+			}
+			// Exact-string checks rather than strings.Contains: "fapi" and
+			// "fstream" (perp) each contain spot's host ("api"/"stream") as
+			// a trailing substring, so a Contains check on spot's expected
+			// host would still pass even if spot were wired to perp's URL.
+			if bv.wsURL != tt.wantWSURL {
+				t.Errorf("wsURL = %q, want %q", bv.wsURL, tt.wantWSURL)
+			}
+			if bv.depthURL != tt.wantDepthURL {
+				t.Errorf("depthURL = %q, want %q", bv.depthURL, tt.wantDepthURL)
+			}
+			if bv.infoURL != tt.wantInfoURL {
+				t.Errorf("infoURL = %q, want %q", bv.infoURL, tt.wantInfoURL)
+			}
+			if bv.needSnapshotAfterBuffer != tt.wantNeedSnapshotAfterBuf {
+				t.Errorf("needSnapshotAfterBuffer = %v, want %v", bv.needSnapshotAfterBuffer, tt.wantNeedSnapshotAfterBuf)
+			}
+			if bv.accept == nil {
+				t.Fatalf("accept is nil")
+			}
+			if got := bv.accept(lastID, true, distinguishing); got != tt.wantAcceptVerdict {
+				t.Errorf("accept(%d, true, %+v) = %v, want %v (fails if acceptPerp/acceptSpot are swapped between constructors)",
+					lastID, distinguishing, got, tt.wantAcceptVerdict)
+			}
+		})
+	}
+}
+
 // TestParseLevels confirms malformed entries are skipped rather than failing
 // the whole message, and that well-formed entries decode to the right price
 // (kept as the exact wire string) and quantity (decimal).
