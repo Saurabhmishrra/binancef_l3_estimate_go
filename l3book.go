@@ -644,13 +644,13 @@ func (ob *L3OrderBook) GetClusteringInfo() (bool, int) {
 	return ob.kmeansMode, ob.numClusters
 }
 
-// RefreshPrecision refreshes precision information for the symbol
-func (ob *L3OrderBook) RefreshPrecision() {
+// SetPrecision installs freshly fetched precision info. The hub calls this;
+// the book does not fetch for itself, because fetching needs the venue's
+// endpoint and the book does not hold a Venue.
+func (ob *L3OrderBook) SetPrecision(info *PrecisionInfo) {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
-	if precisionManager != nil {
-		ob.precision = precisionManager.GetPrecisionInfo(ob.symbol)
-	}
+	ob.precision = info
 }
 
 // aggregateL2 sums each price level's queue back into plain L2 depth. Whatever

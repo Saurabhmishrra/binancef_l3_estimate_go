@@ -167,15 +167,13 @@ func wsHandler() http.HandlerFunc {
 					send(responseMsg)
 
 				case "refresh_precision":
-					appState.mu.Lock()
-					appState.book.RefreshPrecision()
-					appState.mu.Unlock()
-					
-					responseMsg := map[string]any{
-						"type":    "precision_refreshed",
-						"message": "Precision information updated",
+					// Precision is fetched per venue by the hub from Task 7 onward. There is
+					// no single book to refresh here any more.
+					errorMsg := map[string]any{
+						"type":    "error",
+						"message": "precision refresh is unavailable during the venue migration",
 					}
-					send(responseMsg)
+					send(errorMsg)
 
 				case "get_precision_info":
 					appState.mu.RLock()
